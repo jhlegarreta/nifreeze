@@ -175,13 +175,18 @@ class BasePETModel(BaseModel, ABC):
 
 
 class BSplinePETModel(BasePETModel):
-    """A PET imaging realignment model based on B-Spline approximation."""
+    """A PET imaging realignment model based on B-Spline approximation.
+
+    The model fits B-Spline coefficients to the frame-wise signal samples
+    using least squares. It is an approximation, not an interpolant constrained
+    to pass through every frame, so even a locked fit on all frames is not
+    expected to reproduce each input frame exactly.
+    """
 
     __slots__ = {
         "_t": "B-Spline knot time-coordinates",
         "_order": "B-Spline order",
         "_n_ctrl": "Number of B-Spline control points",
-        "_coefficients": "Cached B-Spline coefficients for a locked fit",
     }
 
     def __init__(
@@ -226,10 +231,8 @@ class BSplinePETModel(BasePETModel):
         # Time-coordinates of the B-Spline knots
         self._t = _build_bspline_knots(self._dataset.midframe, self._n_ctrl, self._order)
 
-        self._coefficients = None
-
     def fit_predict(self, index: int | None = None, **kwargs) -> Union[np.ndarray, None]:
-        """Return the corrected volume using B-spline interpolation.
+        """Return the corrected volume using B-spline approximation.
 
         Predictions for times earlier than the configured start time will return
         the prediction for the start time.
@@ -237,37 +240,32 @@ class BSplinePETModel(BasePETModel):
 
         n_jobs = kwargs.pop("n_jobs", min(cpu_count() or 1, 8))
 
-        # Generate a time mask for the frames to fit
-        x_mask = np.ones(len(self._dataset), dtype=bool)
-        if self._locked_fit is None:
-            if index is None:
-                self._locked_fit = True
-            else:
-                # First call in LOVO mode: initialize as unlocked
-                self._locked_fit = False
-                x_mask[index] = False
-        elif index is None:
+        # A repeated request to lock an already locked fit produces no prediction
+        if index is None and self._locked_fit is not None:
             return None
-        elif self._locked_fit:
-            # Already fit on all frames; for held-out prediction keep full-fit mask
-            pass
+
+        if self._locked_fit is not None:
+            # Reuse the full-data fit; don't rebuild its training matrix or refit
+            coefficients = self._locked_fit
         else:
-            # Unlocked LOVO mode
-            x_mask[index] = False
+            # Generate a time mask for the frames to fit
+            x_mask = np.ones(len(self._dataset), dtype=bool)
+            if index is not None:
+                x_mask[index] = False
 
-        x = self._dataset.midframe[x_mask].tolist()
+            x = self._dataset.midframe[x_mask].tolist()
 
-        # A.shape = (T, K - 4); t= n. timepoints, K= n. knots (with padding)
-        A = BSpline.design_matrix(x, t=self._t, k=self._order, extrapolate=False)
+            # A.shape = (T, K - 4); t= n. timepoints, K= n. knots (with padding)
+            A = BSpline.design_matrix(x, t=self._t, k=self._order, extrapolate=False)
 
-        # Get data as 2D array (timepoints x voxels)
-        data = (
-            self._dataset.dataobj.reshape((len(self._dataset), -1))
-            if self._dataset.brainmask is None
-            else self._dataset.dataobj[:, self._dataset.brainmask]
-        )
+            # Get data as 2D array (timepoints x voxels)
+            data = (
+                self._dataset.dataobj.reshape((len(self._dataset), -1))
+                if self._dataset.brainmask is None
+                else self._dataset.dataobj[:, self._dataset.brainmask]
+            )
 
-        if self._coefficients is None:
+            # Perform a least-squares approximation
             X = la.lstsq(
                 A.toarray().astype("float64"),
                 data[x_mask].astype("float64"),
@@ -275,15 +273,17 @@ class BSplinePETModel(BasePETModel):
                 lapack_driver="gelsd",
             )
             coefficients = X[0].T.astype("float32")
-            if self._locked_fit:
-                self._coefficients = coefficients
-        else:
-            coefficients = self._coefficients
+
+            # Only index=None locks the fit. LOVO leaves _locked_fit as None
+            if index is None:
+                self._locked_fit = coefficients
 
         # Generate an interpolation time mask
         interp_mask = np.zeros(len(self._dataset), dtype=bool)
-        interp_index = index if index is not None else slice(0, len(interp_mask))
-        interp_mask[interp_index] = True
+        if index is None:
+            interp_mask[:] = True
+        else:
+            interp_mask[index] = True
 
         A = BSpline.design_matrix(
             self._dataset.midframe[interp_mask], self._t, k=self._order, extrapolate=False
