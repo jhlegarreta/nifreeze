@@ -33,9 +33,14 @@ from skimage.morphology import ball
 
 from nifreeze.analysis.motion import compute_percentage_change
 from nifreeze.viz.motion_viz import (
+    INVALID_COLOR_LIMIT_OUTLIER_PLOT_ERROR_MSG,
+    INVALID_DIFFERENCES_OUTLIER_PLOT_ERROR_MSG,
+    INVALID_TICK_COUNT_OUTLIER_PLOT_ERROR_MSG,
+    MISMATCHED_SHAPES_OUTLIER_PLOT_ERROR_MSG,
     ORIENTATIONS,
     plot_framewise_displacement,
     plot_motion_overlay,
+    plot_slice_outliers,
     plot_volumewise_motion,
 )
 
@@ -159,3 +164,56 @@ def test_plot_motion_overlay(tmp_path, orientation):
     fig = ax.figure
     out_svg = tmp_path / "motion_overlay.svg"
     fig.savefig(out_svg, format="svg")
+
+
+@pytest.mark.parametrize(
+    ("differences", "outliers", "kwargs", "message"),
+    [
+        ([], [], {}, INVALID_DIFFERENCES_OUTLIER_PLOT_ERROR_MSG),
+        ([1, 2], [0, 0], {}, INVALID_DIFFERENCES_OUTLIER_PLOT_ERROR_MSG),
+        (np.zeros((2, 3)), np.zeros((3, 2)), {}, MISMATCHED_SHAPES_OUTLIER_PLOT_ERROR_MSG),
+        (np.zeros((2, 3)), np.zeros((2, 3)), {"color_limit": 0}, INVALID_COLOR_LIMIT_OUTLIER_PLOT_ERROR_MSG),
+        (np.zeros((2, 3)), np.zeros((2, 3)), {"color_limit": np.nan}, INVALID_COLOR_LIMIT_OUTLIER_PLOT_ERROR_MSG),
+        (np.zeros((2, 3)), np.zeros((2, 3)), {"max_volume_ticks": 1}, INVALID_TICK_COUNT_OUTLIER_PLOT_ERROR_MSG),
+        (np.zeros((2, 3)), np.zeros((2, 3)), {"max_slice_ticks": 1}, INVALID_TICK_COUNT_OUTLIER_PLOT_ERROR_MSG),
+    ],
+)
+def test_plot_outlier_distribution_errors(differences, outliers, kwargs, message):
+    with pytest.raises(ValueError, match=f"^{re.escape(message)}$"):
+        plot_outlier_distribution(differences, outliers, **kwargs)
+
+
+@pytest.mark.parametrize(
+    ("n_slices", "n_volumes"),
+    [(72, 111), (60, 90), (84, 125)],
+)
+def test_plot_outlier_distribution(request, tmp_path, n_slices, n_volumes):
+    rng = request.node.rng
+
+    brain_start = n_slices // 8
+    brain_stop = n_slices - n_slices // 10
+
+    differences = np.zeros((n_slices, n_volumes))
+    differences[brain_start:brain_stop] = rng.normal(
+        0, 0.6, (brain_stop - brain_start, n_volumes)
+    )
+    outliers = np.zeros((n_slices, n_volumes), dtype=bool)
+
+    # Sample random positions in each band and in the brain region
+    for start, stop, count in (
+        (0, brain_start, 5),
+        (brain_start, brain_stop, 30),
+        (brain_stop, n_slices, 5),
+    ):
+        positions = rng.choice((stop - start) * n_volumes, count, replace=False)
+        slices = start + positions // n_volumes
+        volumes = positions % n_volumes
+        outliers[slices, volumes] = True
+        differences[slices, volumes] = -4
+
+    fig = plot_slice_outliers(differences, outliers)
+    assert isinstance(fig, Figure)
+
+    out_svg = tmp_path / "slice_outliers.svg"
+    fig.savefig(out_svg, format="svg")
+    plt.close(fig)

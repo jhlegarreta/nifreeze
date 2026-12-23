@@ -27,9 +27,26 @@ import matplotlib.colors as mcolors
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
+from numpy.typing import ArrayLike
+from matplotlib.colors import Colormap
 from matplotlib import colormaps
 from matplotlib.axes import Axes
+from matplotlib.figure import Figure
 from scipy.ndimage import gaussian_filter
+
+INVALID_DIFFERENCES_OUTLIER_PLOT_ERROR_MSG = (
+    "slice_difference must be a nonempty 2D array"
+)
+"""Raised when :func:`nifreeze.viz.motion_viz.plot_slice_outliers` receives an empty or non-2D difference array."""
+
+MISMATCHED_SHAPES_OUTLIER_PLOT_ERROR_MSG = "Both arrays must have the same shape"
+"""Raised when :func:`nifreeze.viz.motion_viz.plot_slice_outliers` receives arrays with different shapes."""
+
+INVALID_COLOR_LIMIT_OUTLIER_PLOT_ERROR_MSG = "color_limit must be finite and positive"
+"""Raised when :func:`nifreeze.viz.motion_viz.plot_slice_outliers` receives an invalid color limit."""
+
+INVALID_TICK_COUNT_OUTLIER_PLOT_ERROR_MSG = "Tick counts must be at least 2"
+"""Raised when :func:`nifreeze.viz.motion_viz.plot_slice_outliers` receives a tick count below two."""
 
 ORIENTATIONS = ["sagittal", "coronal", "axial"]
 
@@ -241,3 +258,113 @@ def plot_motion_overlay(
     ax.axis("off")
 
     return ax
+
+
+def plot_slice_outliers(
+    slice_difference: ArrayLike,
+    outliers: ArrayLike,
+    *,
+    cmap: str | Colormap = "RdBu_r",
+    line_color: str = "#4477bb",
+    background_color: str = "#eaeaf2",
+    grid_color: str = "white",
+    figsize: tuple[float, float] = (9, 7.5),
+    color_limit: float = 4,
+    max_volume_ticks: int = 11,
+    max_slice_ticks: int = 8,
+) -> Figure:
+    """Plot slice differences and the percentage of outliers per volume.
+
+    The heatmap shows the standardized mean slice difference for each slice and volume.
+    Blue and red indicate negative and positive deviations, respectively. The upper
+    panel shows the percentage of slices marked as outliers in each volume. The
+    visualization follows :footcite:p:`bastiani_automated_2019` (Fig. 5), showing the
+    frequency and slice-wise distribution of outliers.
+
+    Parameters
+    ----------
+    slice_difference : :obj:`~numpy.typing.ArrayLike`
+        Standardized slice differences, shaped (slices, volumes).
+    outliers : :obj:`~numpy.typing.ArrayLike`
+        Outlier map of the same shape; nonzero values indicate outliers.
+    cmap : :obj:`str` or :obj:`~matplotlib.colors.Colormap`, optional
+        Heatmap colormap.
+    line_color : :obj:`str`, optional
+        Color of the outlier-percentage line.
+    background_color : :obj:`str`, optional
+        Background color of the upper plot.
+    grid_color : :obj:`str`, optional
+        Grid color of the upper plot.
+    figsize : :obj:`tuple`, optional
+        Figure width and height in inches.
+    color_limit : :obj:`float`, optional
+        Positive limit for the symmetric heatmap scale.
+    max_volume_ticks : :obj:`int`, optional
+        Maximum number of volume tick labels.
+    max_slice_ticks : :obj:`int`, optional
+        Maximum number of slice tick labels.
+
+    Returns
+    -------
+    :obj:`~matplotlib.figure.Figure
+        Matplotlib figure.
+
+    References
+    ----------
+    .. footbibliography::
+    """
+
+    differences = np.asarray(slice_difference, dtype=float)
+    outliers = np.asarray(outliers)
+
+    if differences.ndim != 2 or differences.size == 0:
+        raise ValueError(INVALID_DIFFERENCES_OUTLIER_PLOT_ERROR_MSG)
+    if outliers.shape != differences.shape:
+        raise ValueError(MISMATCHED_SHAPES_OUTLIER_PLOT_ERROR_MSG)
+    if not np.isfinite(color_limit) or color_limit <= 0:
+        raise ValueError(INVALID_COLOR_LIMIT_OUTLIER_PLOT_ERROR_MSG)
+    if max_volume_ticks < 2 or max_slice_ticks < 2:
+        raise ValueError(INVALID_TICK_COUNT_OUTLIER_PLOT_ERROR_MSG)
+
+    n_slices, n_volumes = differences.shape
+    outlier_percent = 100 * np.count_nonzero(outliers, axis=0) / n_slices
+
+    fig = plt.figure(figsize=figsize, layout="constrained")
+    grid = fig.add_gridspec(2, 2, height_ratios=[1, 8], width_ratios=[20, 1], hspace=0.02)
+    top = fig.add_subplot(grid[0, 0])
+    heat = fig.add_subplot(grid[1, 0], sharex=top)
+    color_axis = fig.add_subplot(grid[1, 1])
+
+    # Plot the percentage of outlier slices for each volume
+    top.set_facecolor(background_color)
+    top.plot(np.arange(n_volumes), outlier_percent, color=line_color)
+    top.set_ylabel("% outliers")
+    top.set_ylim(0, max(5, outlier_percent.max() * 1.1))
+    top.grid(color=grid_color)
+    top.tick_params(axis="x", labelbottom=False)
+
+    # Show each slice-volume difference on a symmetric color scale
+    image = heat.imshow(
+        differences,
+        aspect="auto",
+        interpolation="nearest",
+        origin="upper",
+        cmap=cmap,
+        vmin=-color_limit,
+        vmax=color_limit,
+    )
+    heat.set_xlabel("Volume")
+    heat.set_ylabel("Slice")
+
+    # Choose evenly spaced integer ticks, including both endpoints
+    heat.set_xticks(np.unique(np.linspace(
+        0, n_volumes - 1, min(n_volumes, max_volume_ticks), dtype=int
+    )))
+    heat.set_yticks(np.unique(np.linspace(
+        0, n_slices - 1, min(n_slices, max_slice_ticks), dtype=int
+    )))
+
+    colorbar = fig.colorbar(image, cax=color_axis)
+    colorbar.set_label("No. std. devs away from mean slice-difference")
+
+    return fig
