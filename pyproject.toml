@@ -12,27 +12,32 @@ classifiers = [
   "Development Status :: 3 - Alpha",
   "Intended Audience :: Science/Research",
   "Topic :: Scientific/Engineering :: Image Recognition",
-  "Programming Language :: Python :: 3.12",
   "Programming Language :: Python :: 3.13",
   "Programming Language :: Python :: 3.14",
 ]
 license = "Apache-2.0"
 license-files = ["LICEN[CS]E*"]
-requires-python = ">=3.12"
+requires-python = ">=3.13"
 dependencies = [
-  "attrs>=24.1.0",
-  "dipy @ git+https://github.com/dipy/dipy.git@2ecd3655",
-  "joblib",
+  "attrs>=24.3.0",
+  "dipy>=1.12.1",
+  "h5py>=3.13.0",
+  "itk-elastix>=0.25.4",
+  "joblib>=1.5.0",
   "matplotlib>=3.11",
+  "nibabel>=5.3.3",
   "nipype>=1.11.0,<2.0",
   "nitransforms>=25.0.0",
-  "nireports",
-  "numpy>=1.26.0,<2.4.0",
-  "nest-asyncio>=1.5.1",
-  "scikit-image>=0.15.0",
-  "scikit-learn>=1.3.0",
-  "scipy>=1.8.0",
-  "typing-extensions>=4.12",
+  "nireports>=24.0.3",
+  "numpy>=2.3.0",
+  "pandas>=2.3.0",
+  "pillow>=11.0.0",
+  "pyyaml>=6.0.3",
+  "scikit-image>=0.26.0",
+  "scikit-learn>=1.7.0",
+  "scipy>=1.15.0",
+  "tqdm>=4.67.1",
+  "typing-extensions>=4.13.0",
 ]
 dynamic = ["version"]
 
@@ -42,75 +47,83 @@ Home = "https://github.com/nipreps/nifreeze"
 NiPreps = "https://www.nipreps.org/"
 
 [project.optional-dependencies]
-doc = [
-  "furo>=2024.01.29",
-  "nbsphinx",
-  "packaging",
-  "pydot>=1.2.3",
-  "pydotplus",
-  "sphinx>=4.5,<8",
-  "sphinx-argparse",
-  "sphinx-rtd-theme",
-  "sphinxcontrib-apidoc",
-  "sphinxcontrib-napoleon",
-  "sphinxcontrib-versioning",
-  "sphinx-argparse",
-  "sphinxcontrib-bibtex",
-]
-dev = [
-  "ruff",
-  "pre-commit",
-  "pre-commit-hooks",
-]
-plotting = ["nilearn"]
-resmon = ["psutil>=5.4"]
-test = [
-  "coverage",
-  "ipykernel",
-  "mriqc-learn",
-  "pytest>=4.4",
-  "pytest-cov",
-  "pytest-env",
-  "pytest-xdist>=1.28"
-]
-types = [
-  "pandas-stubs",
-  "types-setuptools",
-  "scipy-stubs",
-  "types-attrs",
-  "types-PyYAML",
-  "types-tqdm",
-  "pytest",
-]
+# User-facing optional feature extras (included in wheel metadata)
+plotting = ["nilearn>=0.11.0"]
+resmon = ["psutil>=6.1.1"]
 notebooks = [
   "jupyter",
-  "nbclient",
-  "nbmake",
-  "mriqc-learn",
+  "nbclient>=0.10.1",
+  "nbmake>=1.5.5",
+  "mriqc-learn>=0.0.3",
+  "nest-asyncio>=1.5.1",
   "nipreps-synthstrip",
 ]
 antsopt = [
-  "ConfigSpace",
+  "ConfigSpace>=1.2.1",
   "nipreps",
-  "scikit-image",
-  "smac",
+  "scikit-image>=0.26.0",
+  "smac>=2.3.0",
+]
+
+[dependency-groups]
+# Development, testing, typing, docs, and benchmarking (not published as extras)
+doc = [
+  "furo>=2025.7.19",
+  "nbsphinx>=0.9.6",
+  "packaging>=25.0",
+  "sphinx>=7.4",
+  "sphinx-argparse>=0.6.0",
+  "sphinxcontrib-apidoc>=0.6.0",
+  "sphinxcontrib-bibtex>=2.6.4",
+]
+dev = [
+  "ruff>=0.7.4",
+  "pre-commit>=4.1.0",
+  "pre-commit-hooks>=6.0.0",
+]
+test = [
+  "coverage>=7.6.6",
+  "ipykernel>=6.30.0",
+  "mriqc-learn>=0.0.3",
+  "pytest>=8.3.4",
+  "pytest-cov>=6.1.0",
+  "pytest-env>=1.2.0",
+  "pytest-xdist>=3.7.0"
+]
+types = [
+  "pandas-stubs>=2.2.3.241126",
+  "types-setuptools>=75.5.0.20241116",
+  "scipy-stubs>=1.14.1.4",
+  "types-attrs",
+  "types-PyYAML>=6.0.12.20241221",
+  "types-tqdm>=4.67.0.20241119",
+  "pytest>=8.3.4",
 ]
 benchmark = [
-  "asv",
-  "pyperf",
-  "virtualenv==20.38.0",
+  "asv==0.6.6",
+  "psutil>=6.1.1",
+  "threadpoolctl>=3.6.0",
+  "virtualenv==21.19.0",
 ]
 gallery = [
-  "coverage",
-  "datalad",
-  "datalad-next",
-  "nilearn",
+  "coverage>=7.6.6",
+  "datalad>=1.1.4",
+  "datalad-next>=1.6.0",
+  "nilearn>=0.11.0",
 ]
 
 # Aliases
-docs = ["nifreeze[doc]"]
-tests = ["nifreeze[test]"]
-all = ["nifreeze[antsopt,benchmark,dev,doc,gallery,notebooks,plotting,resmon,test,types]"]
+# Composed groups using PEP 735 includes (instead of self-package extras)
+docs = [{ include-group = "doc" }]
+tests = [{ include-group = "test" }]
+all = [
+  { include-group = "doc" },
+  { include-group = "dev" },
+  { include-group = "test" },
+  { include-group = "types" },
+  { include-group = "benchmark" },
+  { include-group = "gallery" },
+]
 
 [project.scripts]
 nifreeze = "nifreeze.cli.run:main"
@@ -119,11 +132,26 @@ nifreeze = "nifreeze.cli.run:main"
 # Hatch configurations
 #
 
-[tool.hatch.metadata]
-allow-direct-references = true
-
 [tool.hatch.build.targets.sdist]
-exclude = [".git_archival.txt"]  # No longer needed in sdist
+exclude = [
+  ".git_archival.txt",  # No longer needed in sdist
+  "/.dockerignore",
+  "/.gitattributes",
+  "/.github",
+  "/.mailmap",
+  "/.maint",
+  "/.pre-commit-config.yaml",
+  "/.wiki",
+  "/.zenodo.json",
+  "/AGENTS.md",
+  "/CLAUDE.md",
+  "/CONTRIBUTING.md",
+  "/benchmarks",
+  "/docs",
+  "/scripts",
+  "/test/test_gallery.py",  # Tests docs/sphinxext/gallery, not shipped
+  "/tools",
+]
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/nifreeze"]
@@ -147,13 +175,26 @@ version-file = "src/nifreeze/_version.py"
 #
 
 [tool.mypy]
+strict = true
+enable_error_code = ["ignore-without-code", "redundant-expr", "truthy-bool"]
+warn_unreachable = true
 check_untyped_defs = true
 # The prediction-gallery package lives under docs/ (docs tooling, not shipped).
 mypy_path = "docs/sphinxext"
+# Environments and dashboards that asv builds when the benchmarks run locally
+exclude = [
+  "^docs/",
+  "^benchmarks/",
+  "^scripts/",
+  "^test/",
+  "^tools/",
+]
 
 [[tool.mypy.overrides]]
 module = [
   "IPython.*",
+  "itk",
+  "itk.*",
   "nipype.*",
   "nilearn.*",
   "nireports.*",
@@ -169,13 +210,14 @@ module = [
   "skimage.*",
   "pandas",
   "attrs",
+  "psutil",
+  "trxscan.*",
 ]
 ignore_missing_imports = true
 
 [tool.ruff]
 line-length = 99
-target-version = "py312"
-exclude = [
+extend-exclude = [
   ".eggs",
   ".git",
   ".hg",
@@ -202,13 +244,11 @@ ignore = [
   "E203"
 ]
 
-[tool.ruff.lint.flake8-quotes]
-inline-quotes = "double"
-
 [tool.ruff.lint.extend-per-file-ignores]
 "*/__init__.py" = ["F401"]
 ".maint/update_authors.py" = ["C901"]
 "docs/conf.py" = ["E265", "E402"]
+"docs/developers/extending_quickstart.py" = ["I001"]
 "/^\\s*\\.\\. _.*?: http/" = ["E501"]
 
 [tool.ruff.format]
@@ -221,11 +261,18 @@ quote-style = "double"
 known-first-party=["nifreeze"]
 
 [tool.pytest.ini_options]
+minversion = "6.0"
 pythonpath = "src/ test/ docs/sphinxext/"
 norecursedirs = [".*", "_*"]
-addopts = "-v --doctest-modules"
+addopts = [
+  "-v",
+  "-rsxX",
+  "--doctest-modules",
+  "--strict-config",
+  "--strict-markers",
+  "-m not e2e",
+]
 doctest_optionflags = "ALLOW_UNICODE NORMALIZE_WHITESPACE ELLIPSIS"
-env = "PYTHONHASHSEED=0"
 markers = [
   "random_base_data: Custom marker for random base data tests",
   "random_bval_data: Custom marker for random b-val data tests",
@@ -235,13 +282,23 @@ markers = [
   "random_pet_data: Custom marker for random pet data tests",
   "random_uniform_ndim_data: Custom marker for random multi-dimensional data tests",
   "random_uniform_spatial_data: Custom marker for random spatial data tests",
+  "memory: Opt-in peak-RSS memory tests (heavier fixtures; run explicitly with -m memory)",
+  "e2e: Opt-in end-to-end tests on simulated motion (run explicitly with -m e2e)",
+  "slow: Exhaustive grids of cases; CI deselects them on pull requests and pushes, and runs them weekly",
 ]
+xfail_strict = true
 filterwarnings = [
   "ignore::DeprecationWarning",
   # DIPY
   "ignore:Updating b0_threshold to.*:UserWarning",
   # scikit-learn
   "ignore:The optimal value found for dimension.*:sklearn.exceptions.ConvergenceWarning",
+  # GIN's nfHDF5 files are of version 1, whose gradient tables are read as RAS+B (#642)
+  "ignore:.*/dwi(_motion)?\\.h5 is an nfHDF5 file of version 1,:UserWarning",
+]
+log_level = "INFO"
+testpaths = [
+  "test",
 ]
 
 [tool.coverage.run]
@@ -256,9 +313,10 @@ omit = [
 
 [tool.coverage.report]
 # Regexes for lines to exclude from consideration
-exclude_lines = [
+exclude_also = [
   "raise NotImplementedError",
   "warnings\\.warn",
+  "pragma: no cover",  # pragma is just a convention here
 ]
 
 [tool.codespell]
@@ -266,4 +324,188 @@ exclude_lines = [
 # mapp, reson -- Mapp. and Reson. abbreviations in citation
 ignore-words-list = "nd,mapp,reson"
 skip = """
-./.git,*.pdf,*.svg,*.min.js,*.ipynb"""
+./.git,./docs/edd/gallery,*.pdf,*.svg,*.min.js,*.ipynb,uv.lock"""
+
+[tool.tox]
+requires = ["tox>=4"]
+env_list = [
+  { product = [["py313", "py314", "py315"], ["latest", "min"]] },
+  "notebooks",
+]
+skip_missing_interpreters = true
+
+[tool.tox.labels]
+test = [
+  "py313-latest",
+  "py313-min",
+  "py314-latest",
+  "py314-min",
+  "py315-latest",
+  "py315-min",
+]
+notebooks = ["notebooks"]
+gallery = ["gallery"]
+docs = ["docs"]
+check = ["typecheck", "spellcheck", "build", "build-strict"]
+pre-release = ["build", "build-strict"]
+release = ["publish"]
+
+[tool.tox.gh.python]
+"3.13" = ["py313-latest", "py313-min"]
+"3.14" = ["py314-latest", "py314-min"]
+"3.15" = ["py315-latest", "py315-min"]
+
+[tool.tox.env_run_base]
+description = "Pytest with coverage"
+pass_env = [
+  # getpass.getuser() sources for Windows:
+  "LOGNAME",
+  "USER",
+  "LNAME",
+  "USERNAME",
+  # Pass user color preferences through
+  "PY_COLORS",
+  "FORCE_COLOR",
+  "NO_COLOR",
+  "CLICOLOR",
+  "CLICOLOR_FORCE",
+  "CURBRANCH",
+  "GITHUB_ACTIONS",
+  "TEST_DATA_HOME",
+  "TEST_OUTPUT_DIR",
+  "TEST_WORK_DIR",
+  "DIPY_HOME",
+  "NIFREEZE_PHANTOMS",
+  "PYTHONHASHSEED",
+  "PYTEST_ADDOPTS",
+  "ITK_GLOBAL_DEFAULT_NUMBER_OF_THREADS",
+  "PATH",
+  "NIFREEZE_WERRORS",
+]
+dependency_groups = ["test"]
+commands = [
+  [
+    "pytest",
+    "-s",
+    "--cov",
+    "nifreeze",
+    "--cov-report",
+    "xml",
+    "--durations=25",
+    "--junitxml=test-results.xml",
+    "src",
+    "test",
+    { replace = "posargs", default = ["-n", "auto"], extend = true },
+  ],
+]
+
+[tool.tox.env."*-min"]
+description = "Pytest with coverage, at the lowest versions the dependencies allow"
+uv_resolution = "lowest-direct"
+
+[tool.tox.env.notebooks]
+description = "Run notebooks"
+pass_env = [
+  # getpass.getuser() sources for Windows:
+  "LOGNAME",
+  "USER",
+  "LNAME",
+  "USERNAME",
+  # Pass user color preferences through
+  "PY_COLORS",
+  "FORCE_COLOR",
+  "NO_COLOR",
+  "CLICOLOR",
+  "CLICOLOR_FORCE",
+  "CURBRANCH",
+  "GITHUB_ACTIONS",
+  "TEST_DATA_HOME",
+  "TEST_OUTPUT_DIR",
+  "TEST_WORK_DIR",
+  "PYTHONHASHSEED",
+  "ITK_GLOBAL_DEFAULT_NUMBER_OF_THREADS",
+  "PATH",
+]
+dependency_groups = ["test"]
+extras = ["notebooks"]
+# command pytest --nbmake docs/notebooks/*.ipynb
+# not working due to https://github.com/tox-dev/tox/issues/1571
+commands = [["python", "{toxinidir}/tools/run_notebooks.py"]]
+
+[tool.tox.env.gallery]
+description = "Generate the prediction gallery (coverage manifest + executed notebooks)"
+pass_env = [
+  "LOGNAME",
+  "USER",
+  "LNAME",
+  "USERNAME",
+  "PY_COLORS",
+  "FORCE_COLOR",
+  "NO_COLOR",
+  "CLICOLOR",
+  "CLICOLOR_FORCE",
+  "CURBRANCH",
+  "GITHUB_ACTIONS",
+  "DIPY_HOME",
+  "NIFREEZE_GALLERY_DATA",
+  "NIFREEZE_GALLERY_OUT",
+  "PYTHONHASHSEED",
+  "PATH",
+]
+dependency_groups = ["gallery"]
+commands = [["python", "{toxinidir}/tools/run_gallery.py"]]
+
+[tool.tox.env.docs]
+description = "Build documentation site"
+allowlist_externals = ["make"]
+pass_env = [
+  { replace = "ref", of = ["env_run_base", "pass_env"], extend = true },
+  "HOME",
+]
+dependency_groups = ["doc"]
+commands = [
+  [
+    "make",
+    "-C",
+    "docs/",
+    "SPHINXOPTS=-W -v",
+    "BUILDDIR={env:HOME}/docs",
+    "OUTDIR={env:CURBRANCH:html}",
+    "html",
+  ],
+]
+
+[tool.tox.env.typecheck]
+description = "Run mypy type checking"
+deps = ["mypy", "microsoft-python-type-stubs @ git+https://github.com/microsoft/python-type-stubs.git"]
+dependency_groups = ["types"]
+commands = [["mypy", "."]]
+
+[tool.tox.env.spellcheck]
+description = "Check spelling"
+deps = ["codespell[toml]"]
+skip_install = true
+commands = [["codespell", ".", { replace = "posargs", extend = true }]]
+
+[tool.tox.env.build]
+deps = ["build", "twine"]
+skip_install = true
+commands = [
+  ["python", "-m", "build"],
+  ["python", "-m", "twine", "check", "dist/*"],
+]
+
+[tool.tox.env.build-strict]
+deps = ["build", "twine"]
+skip_install = true
+set_env = { PYTHONWARNINGS = "error" }
+commands = [
+  ["python", "-m", "build"],
+  ["python", "-m", "twine", "check", "dist/*"],
+]
+
+[tool.tox.env.publish]
+depends = ["build"]
+deps = ["twine"]
+skip_install = true
+commands = [["python", "-m", "twine", "upload", "dist/*"]]

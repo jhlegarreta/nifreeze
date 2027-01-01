@@ -23,7 +23,12 @@
 """Models for nuclear imaging."""
 
 from abc import ABC, ABCMeta, abstractmethod
+<<<<<<< HEAD
 from typing import Union
+=======
+from os import cpu_count
+from typing import Any, Union
+>>>>>>> upstream/main
 
 import numpy as np
 
@@ -32,7 +37,7 @@ from scipy import linalg as la
 from scipy.interpolate import BSpline
 
 from nifreeze.data.pet import PET
-from nifreeze.model.base import BaseModel
+from nifreeze.model.base import BaseModel, FittingModel, PredictingModel
 
 PET_OBJECT_ERROR_MSG = "Dataset MUST be a PET object."
 """PET object error message."""
@@ -65,16 +70,20 @@ MIN_TIMEPOINTS_ERROR_MSG = """\
 """PET model fitting minimum fitting timepoint allowed values error."""
 
 
-def _exec_fit(model, data, chunk=None, **kwargs):
+def _exec_fit(
+    model: FittingModel, data: np.ndarray, chunk: int | None = None, **kwargs: Any
+) -> tuple[Any, int | None]:
     return model.fit(data, **kwargs), chunk
 
 
-def _exec_predict(model, chunk=None, **kwargs):
+def _exec_predict(
+    model: PredictingModel, chunk: int | None = None, **kwargs: Any
+) -> tuple[np.ndarray, int | None]:
     """Propagate model parameters and call predict."""
     return np.squeeze(model.predict(**kwargs)), chunk
 
 
-def _build_bspline_knots(x, n_ctrl, order):
+def _build_bspline_knots(x: np.ndarray, n_ctrl: int, order: int) -> np.ndarray:
     """Build an open/clamped B-spline knot vector over the domain of ``x``.
 
     Constructs a 1D knot vector (in the same units as ``x``) suitable
@@ -90,9 +99,9 @@ def _build_bspline_knots(x, n_ctrl, order):
     x : :obj:`~numpy.ndarray`
         1D monotonically increasing values defining the domain
         ``[x[0], x[-1]]``. Only the first and last values are used.
-    n_ctrl : int
+    n_ctrl : :obj:`int`
         Number of control points for the spline.
-    order : int
+    order : :obj:`int`
         Order of the spline.
 
     Returns
@@ -134,13 +143,16 @@ class BasePETModel(BaseModel, ABC):
         "_models": "List with one or more (if parallel execution) model instances",
     }
 
+    # Narrow the inherited dataset type for PET-specific attributes
+    _dataset: PET
+
     def __init__(
         self,
         dataset: PET,
         min_timepoints: int = MIN_N_TIMEPOINTS,
-        **kwargs,
-    ):
-        """Initialization.
+        **kwargs: Any,
+    ) -> None:
+        """
 
         Parameters
         ----------
@@ -168,7 +180,7 @@ class BasePETModel(BaseModel, ABC):
         return self._locked_fit is not None
 
     @abstractmethod
-    def fit_predict(self, index: int | None = None, **kwargs) -> Union[np.ndarray, None]:
+    def fit_predict(self, index: int | None = None, **kwargs: Any) -> Union[np.ndarray, None]:
         """Predict the corrected volume."""
         return None
 
@@ -187,8 +199,8 @@ class BSplinePETModel(BasePETModel):
         dataset: PET,
         n_ctrl: int = DEFAULT_BSPLINE_N_CTRL,
         order: int = DEFAULT_BSPLINE_ORDER,
-        **kwargs,
-    ):
+        **kwargs: Any,
+    ) -> None:
         """Create the B-Spline interpolating matrix.
 
         Parameters
@@ -235,6 +247,7 @@ class BSplinePETModel(BasePETModel):
         """
         # Generate a time mask for the frames to fit
         x_mask = np.ones(len(self._dataset), dtype=bool)
+
         if index is not None:
             x_mask[index] = False
         x = self._dataset.midframe[x_mask].tolist()
@@ -242,22 +255,22 @@ class BSplinePETModel(BasePETModel):
         # A.shape = (T, K - 4); t= n. timepoints, K= n. knots (with padding)
         A = BSpline.design_matrix(x, t=self._t, k=self._order, extrapolate=False)
 
-        # Get data as 2D array (voxels x timepoints)
+        # Get data as 2D array (timepoints x voxels)
         data = (
-            self._dataset.dataobj.reshape((-1, len(self._dataset)))
+            self._dataset.dataobj.reshape((len(self._dataset), -1))
             if self._dataset.brainmask is None
-            else self._dataset.dataobj[self._dataset.brainmask, :]
+            else self._dataset.dataobj[:, self._dataset.brainmask]
         )
 
         X = la.lstsq(
             A.toarray().astype("float64"),
-            data[:, x_mask].T.astype("float64"),
+            data[x_mask].astype("float64"),
             cond=None,
             lapack_driver="gelsd",
         )
         return X[0].T.astype("float32")
 
-    def fit_predict(self, index: int | None = None, **kwargs) -> Union[np.ndarray, None]:
+    def fit_predict(self, index: int | None = None, **kwargs: Any) -> Union[np.ndarray, None]:
         """Return the corrected volume using B-spline interpolation.
 
         In LOVO mode, the coefficients are fit on every frame but ``index``. With
@@ -277,18 +290,22 @@ class BSplinePETModel(BasePETModel):
 
         coefficients = self._locked_fit if self._locked_fit is not None else self._fit(index)
 
+        # Generate an interpolation time mask
+        interp_mask = np.zeros(len(self._dataset), dtype=bool)
+        interp_mask[index] = True
+
         A = BSpline.design_matrix(
-            self._dataset.midframe[[index]], self._t, k=self._order, extrapolate=False
+            self._dataset.midframe[interp_mask], self._t, k=self._order, extrapolate=False
         )
 
         # A is 1 x C (num. coeff); coefficients is V (num. voxels) x C
         predicted = np.squeeze(A @ coefficients.T)
 
         brainmask = self._dataset.brainmask
-        datashape = self._dataset.dataobj.shape[:3]
+        datashape = self._dataset.shape3d
 
         if brainmask is None:
-            return predicted.reshape(datashape)
+            return np.asarray(predicted.reshape(datashape))
 
         retval = np.zeros(datashape, dtype=self._dataset.dataobj.dtype)
         retval[brainmask] = predicted

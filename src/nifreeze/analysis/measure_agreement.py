@@ -140,7 +140,7 @@ def compute_bland_altman_features(
     # Compute differences, mean difference, and std dev of differences
     diff = data1 - data2
     mean_diff = np.mean(diff)
-    std_diff = np.std(diff, axis=axis)
+    std_diff = float(np.std(diff, axis=axis))
     # std_diff = np.std(diff, ddof=1)  # Use Bessel's correction
 
     # Compute confidence interval limits of agreement (LoA)
@@ -199,7 +199,7 @@ def get_reliability_mask(diff: np.ndarray, loa_lower: float, loa_upper: float) -
 
 def identify_bland_altman_salient_data(
     data1: np.ndarray, data2: np.ndarray, ci: float, top_n: int, percentile: float = 0.75
-) -> dict:
+) -> dict[str, np.ndarray]:
     """Identify the Bland-Altman (BA) plot salient data.
 
     Given the Bland-Altman data arrays, identifies the left- and right-most

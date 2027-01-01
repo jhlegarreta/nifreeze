@@ -21,14 +21,17 @@
 #     https://www.nipreps.org/community/licensing/
 #
 
+import re
+
 import numpy as np
+import pytest
 
 from nifreeze.data.base import BaseDataset
-from nifreeze.estimator import Estimator
+from nifreeze.estimator import MISSING_PREDICTION_ERROR_MSG, Estimator
 from nifreeze.model.base import BaseModel
 from nifreeze.utils import iterators
 
-DATAOBJ_SIZE = (5, 5, 5, 7)
+DATAOBJ_SIZE = (7, 5, 5, 5)
 
 
 class DummyInsiderModel(BaseModel):
@@ -37,23 +40,26 @@ class DummyInsiderModel(BaseModel):
 
     def fit_predict(self, index: int | None = None, **kwargs):
         # Return the indexed volume
-        return self._dataset.dataobj[..., index]
+        return self._dataset.dataobj[index]
 
 
 class DummyDataset(BaseDataset):
     def __init__(self, rng):
-        self.dataobj = rng.uniform(0.0, 1.0, DATAOBJ_SIZE)  # np.ones(DATAOBJ_SIZE)
-        self.brainmask = rng.choice([True, False], size=self.dataobj.shape[:-1]).astype(bool)
-        self.affine = np.eye(4)
+        dataobj = rng.uniform(0.0, 1.0, DATAOBJ_SIZE)  # np.ones(DATAOBJ_SIZE)
+        super().__init__(
+            dataobj=dataobj,
+            affine=np.eye(4),
+            brainmask=rng.choice([True, False], size=dataobj.shape[1:]).astype(bool),
+        )
 
     def __len__(self):
-        return self.dataobj.shape[-1]
+        return self.dataobj.shape[0]
 
     def __getitem__(self, idx):
         # Return the indexed volume and a dummy value
-        return self.dataobj[..., idx], None
+        return self.dataobj[idx], None
 
-    def set_transform(self, idx, matrix):
+    def set_transform(self, idx, matrix, field="motion"):
         pass
 
 
@@ -64,12 +70,13 @@ class DummyDWIDataset(BaseDataset):
         self.brainmask = brainmask_dataobj
         self.bzero = b0_dataobj
         self.gradients = gradients
+        self.motion = None
 
     def __len__(self):
-        return self.dataobj.shape[-1]
+        return self.dataobj.shape[0]
 
     def __getitem__(self, idx):
-        return self.dataobj[..., idx], None, self.gradients[idx, ...]
+        return self.dataobj[idx], None, self.gradients[idx, ...]
 
 
 class DummyPETDataset(BaseDataset):
@@ -79,12 +86,13 @@ class DummyPETDataset(BaseDataset):
         self.brainmask = brainmask_dataobj
         self.midframe = midframe
         self.total_duration = total_duration
+        self.motion = None
 
     def __len__(self):
-        return self.dataobj.shape[-1]
+        return self.dataobj.shape[0]
 
     def __getitem__(self, idx):
-        return self.dataobj[..., idx], None, self.midframe[idx]
+        return self.dataobj[idx], None, self.midframe[idx]
 
 
 def test_estimator_init_model_instance(request):
@@ -112,3 +120,26 @@ def test_estimator_init_model_string(request, monkeypatch):
     est.run(_dataset)
     assert isinstance(est._model, str)
     assert est._model == model_name
+
+
+@pytest.mark.parametrize("index", [0, 3, 6])
+def test_estimator_rejects_missing_prediction(request, monkeypatch, index):
+    dataset = DummyDataset(rng=request.node.rng)
+    model = DummyInsiderModel(dataset=dataset)
+    registration_calls = []
+
+    def registration(*args, **kwargs):
+        registration_calls.append((args, kwargs))
+
+    monkeypatch.setattr(DummyInsiderModel, "fit_predict", lambda self, *args, **kwargs: None)
+    monkeypatch.setattr(iterators, "random_iterator", lambda **kwargs: iter([index]))
+    monkeypatch.setattr(
+        "nifreeze.estimator.RegistrationFactory.init",
+        lambda *args, **kwargs: registration,
+    )
+
+    message = MISSING_PREDICTION_ERROR_MSG.format(index=index)
+    with pytest.raises(RuntimeError, match=re.escape(message)):
+        Estimator(model=model).run(dataset, instant_update=False)
+
+    assert not registration_calls

@@ -69,7 +69,9 @@ def set_command(monkeypatch):
         yield
 
 
-def test_help(capsys):
+def test_help(capsys, monkeypatch):
+    # Python 3.14's argparse colors the help when FORCE_COLOR is set (as on CI)
+    monkeypatch.setenv("PYTHON_COLORS", "0")
     with pytest.raises(SystemExit):
         main(["--help"])
     captured = capsys.readouterr()
@@ -90,7 +92,7 @@ def test_nifreeze_call(monkeypatch, initial_argv0, expect_rewrite):
     """
     orig_modules = sys.modules.copy()
 
-    recorder = {"called": False, "argv": None}
+    recorder: dict[str, object] = {"called": False, "argv": None}
 
     # Remove any pre-existing nifreeze-related modules to avoid runpy's warning:
     # runpy warns when it finds nifreeze.__main__ in sys.modules after the package

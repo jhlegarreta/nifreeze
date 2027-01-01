@@ -1,0 +1,67 @@
+name: Synthetic phantom fixture
+description: >-
+  Restore the small synthetic dataset of ``tools/phantoms/phantom.py fixture`` from the
+  cache, or simulate it, and return its location as an output.
+
+inputs:
+  path:
+    description: Directory of the dataset
+    required: false
+    default: ~/nifreeze-phantoms
+
+outputs:
+  path:
+    description: Absolute path of the dataset
+    value: ${{ steps.locate.outputs.path }}
+  cache-hit:
+    description: Whether the dataset came from the cache
+    value: ${{ steps.restore.outputs.cache-hit }}
+
+runs:
+  using: composite
+  steps:
+    - name: Locate the dataset
+      id: locate
+      shell: bash
+      env:
+        DATASET: ${{ inputs.path }}
+      run: |
+        DATASET="${DATASET/#\~/$HOME}"
+        if [[ -z "$DATASET" || "$DATASET" == *$'\n'* || "$DATASET" == *$'\r'* ]]; then
+          echo "::error::Phantom fixture path must be a non-empty, single-line path"
+          exit 1
+        fi
+        printf 'path=%s\n' "$DATASET" >> "$GITHUB_OUTPUT"
+
+    - name: Restore the dataset
+      id: restore
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ steps.locate.outputs.path }}
+        # What the dataset depends on: the generator and its environment, the protocol,
+        # and the NiFreeze code it calls (the noise, and the motions of the plan)
+        key: phantom-fixture-v1-${{ hashFiles('tools/phantoms/phantom.py', 'tools/phantoms/phantom.py.lock', 'tools/phantoms/protocols.toml', 'tools/phantoms/protocols/sherbrooke.b', 'src/nifreeze/testing/phantoms.py', 'src/nifreeze/testing/perturbations.py', 'src/nifreeze/analysis/sensitivity.py') }}
+
+    - name: Install uv
+      if: steps.restore.outputs.cache-hit != 'true'
+      uses: astral-sh/setup-uv@2a39bcff78b189a5800d31cfcf0205c7a3e8381e # v10.4.1
+      with:
+        enable-cache: true
+        # TRXScan is built from its pinned commit; uv's cache keeps the build
+        cache-dependency-glob: tools/phantoms/phantom.py.lock
+        cache-suffix: phantoms
+
+    - name: Simulate the dataset
+      if: steps.restore.outputs.cache-hit != 'true'
+      shell: bash
+      env:
+        NIFREEZE_PHANTOMS: ${{ steps.locate.outputs.path }}
+      # As locked, which the key hashes; phantoms.yml reports a stale lock (#655)
+      run: uv run --frozen tools/phantoms/phantom.py fixture --out "$NIFREEZE_PHANTOMS"
+
+    - name: Save the dataset
+      if: steps.restore.outputs.cache-hit != 'true'
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ steps.locate.outputs.path }}
+        key: ${{ steps.restore.outputs.cache-primary-key }}

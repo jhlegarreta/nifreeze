@@ -7,12 +7,15 @@ http://www.sphinx-doc.org/en/master/config
 
 """
 
+from __future__ import annotations
+
 import os
 import sys
+from pathlib import Path
 
 from packaging.version import Version
 
-from nifreeze import __copyright__, __packagename__, __version__
+from nifreeze import __copyright__, __version__
 
 # The prediction-gallery harness lives under docs/sphinxext (docs tooling).
 sys.path.insert(0, os.path.abspath("sphinxext"))
@@ -24,7 +27,7 @@ sys.path.insert(0, os.path.abspath("sphinxext"))
 # sys.path.append(os.path.abspath("sphinxext"))
 
 # -- Project information -----------------------------------------------------
-project = __packagename__
+project = "NiFreeze"
 copyright = __copyright__
 author = "The NiPreps Developers"
 
@@ -32,6 +35,13 @@ author = "The NiPreps Developers"
 version = Version(__version__).public
 # The full version, including alpha/beta/rc tags
 release = __version__
+# How the version menu labels this build (a final release has no label)
+if Version(__version__).is_devrelease:
+    version_kind = "development"
+elif Version(__version__).is_prerelease:
+    version_kind = "pre-release"
+else:
+    version_kind = ""
 
 # -- General configuration ---------------------------------------------------
 extensions = [
@@ -51,14 +61,17 @@ extensions = [
 ]
 
 # No notebooks are rendered at present: the prediction gallery is generated as
-# plain rST pages under gallery/, and the top-level notebooks are excluded below.
+# plain rST pages under edd/gallery/, and the notebooks are excluded below.
 # nbsphinx stays configured (and set to never execute, which would need the full
 # scientific stack + data downloads) so notebooks can return without re-wiring.
 nbsphinx_execute = "never"
+# Nor load require.js from a CDN on every page, which only notebooks with widgets need
+nbsphinx_requirejs_path = ""
 
 autodoc_mock_imports = [
     "dipy",
     "h5py",
+    "itk",
     "joblib",
     "matplotlib",
     "nest_asyncio",
@@ -113,8 +126,24 @@ exclude_patterns = [
     # here; excluding them keeps nbsphinx from warning that they are not in any
     # toctree.
     "notebooks/*.ipynb",
+    # Included by the pages that use its links, not a page of its own
+    "links.rst",
     ".ipynb_checkpoints",
 ]
+
+# The prediction gallery pages are not tracked: CI downloads those published by the
+# ``gallery`` workflow (``tools/fetch_gallery.py``). Datasets without a page get a
+# placeholder, and fetched pages of unregistered datasets are left out, so the
+# toctree in ``gallery.rst`` stays consistent either way.
+from gallery.datasets import DATASETS as GALLERY_DATASETS  # noqa: E402
+from gallery.pages import ensure_pages, provenance_rst  # noqa: E402
+
+GALLERY_DIR = Path(__file__).parent / "edd" / "gallery"
+exclude_patterns += [
+    f"edd/gallery/{name}.rst"
+    for name in ensure_pages(GALLERY_DIR, [d.name for d in GALLERY_DATASETS])
+]
+rst_epilog = f".. |gallery_provenance| replace:: {provenance_rst(GALLERY_DIR)}\n"
 
 # The name of the Pygments (syntax highlighting) style to use.
 pygments_style = None
@@ -126,12 +155,19 @@ pygments_style = None
 # a list of builtin themes.
 #
 html_theme = "furo"
+html_title = "NiFreeze"
+# Each page links to its source on GitHub
+html_theme_options = {
+    "source_repository": "https://github.com/nipreps/nifreeze/",
+    "source_branch": "main",
+    "source_directory": "docs/",
+}
+html_context = {"version_kind": version_kind}
 
 # Theme options are theme-specific and customize the look and feel of a theme
 # further.  For a list of options available for each theme, see the
 # documentation.
 #
-# html_theme_options = {}
 
 # Add any paths that contain custom static files (such as style sheets) here,
 # relative to this directory. They are copied after the builtin static files,
@@ -144,15 +180,19 @@ html_css_files = [
     "css/version-switch.css",
 ]
 
-# Custom sidebar templates, must be a dictionary that maps document names
-# to template names.
-#
-# The default sidebars (for documents that don't match any pattern) are
-# defined by theme itself.  Builtin themes are using these templates by
-# default: ``['localtoc.html', 'relations.html', 'sourcelink.html',
-# 'searchbox.html']``.
-#
-# html_sidebars = {}
+# Furo's sidebar, with the version menu under the project's name (and without the
+# Read the Docs ads)
+html_sidebars = {
+    "**": [
+        "sidebar/brand.html",
+        "sidebar/versions.html",
+        "sidebar/search.html",
+        "sidebar/scroll-start.html",
+        "sidebar/navigation.html",
+        "sidebar/scroll-end.html",
+        "sidebar/variant-selector.html",
+    ]
+}
 
 # Sphinx extension for BibTeX style citations.
 # https://github.com/mcmtroffaes/sphinxcontrib-bibtex
@@ -271,31 +311,243 @@ intersphinx_mapping = {
     "numpy": ("https://numpy.org/doc/stable/", None),
     "python": ("https://docs.python.org/3/", None),
     "scipy": ("https://docs.scipy.org/doc/scipy/", None),
+    "sklearn": ("https://scikit-learn.org/stable/", None),
     "smriprep": ("https://www.nipreps.org/smriprep/", None),
     "templateflow": ("https://www.templateflow.org/python-client", None),
 }
 
-# -- Options for versioning extension ----------------------------------------
-scv_show_banner = True
-
-
 # -- Special functions -------------------------------------------------------
+import ast
 import inspect
+import textwrap
+from collections.abc import Callable
+from typing import Protocol, cast
+
+import attrs
+from sphinx.ext.autodoc import AttributeDocumenter, DataDocumenter
+
+# Sphinx 9 uses a new autodoc implementation; custom documenters require
+# the legacy implementation. Sphinx 7.4 ignores this setting.
+autodoc_use_legacy_class_based = True
+
+
+def _source_tree(obj):
+    """Parse an object's source, or return None if it is unavailable."""
+    try:
+        return ast.parse(textwrap.dedent(inspect.getsource(obj)))
+    except (OSError, TypeError, SyntaxError):
+        return None
+
+
+def _assignment_expression(parent, name):
+    """Find a direct assignment to a module or class attribute."""
+    tree = _source_tree(parent)
+    if tree is None:
+        return None
+
+    body = tree.body
+    if inspect.isclass(parent):
+        class_node = next(
+            (node for node in body if isinstance(node, ast.ClassDef)),
+            None,
+        )
+        if class_node is None:
+            return None
+        body = class_node.body
+
+    matches = []
+    for node in body:
+        if isinstance(node, ast.Assign):
+            # Handle both `name = expression` and `a = name = expression`.
+            if any(isinstance(target, ast.Name) and target.id == name for target in node.targets):
+                matches.append(node.value)
+        elif isinstance(node, ast.AnnAssign):
+            # Handle `name: type = expression`.
+            if isinstance(node.target, ast.Name) and node.target.id == name:
+                if node.value is not None:
+                    matches.append(node.value)
+
+    # Multiple assignments are ambiguous; retain Sphinx's runtime value.
+    return ast.unparse(matches[0]) if len(matches) == 1 else None
+
+
+def _source_value_line(line: str, expression: str | None) -> str:
+    """Replace a generated value with its source expression."""
+    if line.startswith("   :value: ") and expression is not None:
+        return f"   :value: {expression}"
+    return line
+
+
+class _AttrsField(Protocol):
+    """Runtime attrs field metadata missing from the installed stubs."""
+
+    alias: str | None
+    init: bool
+    default: object
+
+
+class _AttrsFactory(Protocol):
+    """The callable stored in an attrs Factory wrapper."""
+
+    factory: Callable[..., object]
+
+
+class _FactoryLabel:
+    """Display a factory's name without calling it."""
+
+    def __init__(self, factory):
+        self.name = getattr(factory, "__qualname__", type(factory).__qualname__)
+
+    def __repr__(self):
+        return f"<factory: {self.name}>"
+
+
+class _SourceExpression:
+    """Make inspect.Signature render an expression without quoting it."""
+
+    def __init__(self, expression):
+        self.expression = expression
+
+    def __repr__(self):
+        return self.expression
+
+
+class SourceDataDocumenter(DataDocumenter):
+    """Display source expressions for module-level data."""
+
+    _source_value: str | None = None
+
+    def add_directive_header(self, sig: str) -> None:
+        self._source_value = _assignment_expression(self.parent, self.objpath[-1])
+        try:
+            super().add_directive_header(sig)
+        finally:
+            self._source_value = None
+
+    def add_line(self, line: str, source: str, *lineno: int) -> None:
+        super().add_line(_source_value_line(line, self._source_value), source, *lineno)
+
+
+class SourceAttributeDocumenter(AttributeDocumenter):
+    """Display source expressions for class attributes."""
+
+    _source_value: str | None = None
+
+    def add_directive_header(self, sig: str) -> None:
+        self._source_value = _assignment_expression(self.parent, self.objpath[-1])
+        try:
+            super().add_directive_header(sig)
+        finally:
+            self._source_value = None
+
+    def add_line(self, line: str, source: str, *lineno: int) -> None:
+        super().add_line(_source_value_line(line, self._source_value), source, *lineno)
+
+
+def _register_source_documenters(app, config):
+    """Override autodoc's documenters after they have been registered."""
+    app.add_autodocumenter(SourceDataDocumenter, override=True)
+    app.add_autodocumenter(SourceAttributeDocumenter, override=True)
+
+
+def _source_defaults(obj):
+    """Map parameter names to default expressions from the function source."""
+    tree = _source_tree(inspect.unwrap(obj))
+    if tree is None:
+        return {}
+
+    function = next(
+        (node for node in tree.body if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))),
+        None,
+    )
+    if function is None:
+        return {}
+
+    args = function.args
+    positional = args.posonlyargs + args.args
+
+    # Positional defaults correspond to the trailing positional parameters.
+    defaults = {
+        arg.arg: ast.unparse(default)
+        for arg, default in zip(
+            positional[len(positional) - len(args.defaults) :],
+            args.defaults,
+        )
+    }
+
+    # Keyword-only defaults align one-to-one; None means no default.
+    defaults.update(
+        (arg.arg, ast.unparse(default))
+        for arg, default in zip(args.kwonlyargs, args.kw_defaults)
+        if default is not None
+    )
+    return defaults
 
 
 def autodoc_process_signature(app, what, name, obj, options, signature, return_annotation):
-    """Replace the class signature by the signature from cls.__init__"""
+    """Sphinx hook: post-process rendered signatures.
 
-    if what == "class" and hasattr(obj, "__init__"):
-        try:
-            init_signature = inspect.signature(obj.__init__)
-            # Convert the Signature object to a string
-            return str(init_signature), return_annotation
-        except ValueError:
-            # Handle cases where `inspect.signature` fails
-            return signature, return_annotation
-    return signature, return_annotation
+    Replaces the class signature by the signature from cls.__init__,
+    renders attrs factory defaults by name without invoking them, and
+    renders default expressions from source.
+    """
+
+    # Leave objects without a signature unchanged; Sphinx 9 can fail if a
+    # replacement is returned for them (e.g., typing.TypeVar). Only rewrite
+    # class, function, and method signatures.
+    if signature is None or what not in {"class", "function", "method"}:
+        return None
+
+    target = obj.__init__ if what == "class" else obj
+    try:
+        sig = inspect.signature(target)
+        defaults = _source_defaults(target)
+    except (TypeError, ValueError):
+        return None
+
+    factories: dict[str, Callable[..., object]] = {}
+    if what == "class" and attrs.has(obj):
+        # The stubs describe Factory as a function, but at runtime it is a class.
+        factory_type = cast(type, attrs.Factory)
+
+        for field in attrs.fields(obj):
+            # The installed stubs do not expose the field's initializer alias.
+            attribute = cast(_AttrsField, field)
+            default = attribute.default
+            if (
+                attribute.init
+                and attribute.alias is not None
+                and isinstance(default, factory_type)
+            ):
+                # The runtime check ensures this default is a Factory wrapper.
+                factories[attribute.alias] = cast(_AttrsFactory, default).factory
+
+    if not defaults and what != "class":
+        return None
+
+    parameters = []
+    for param in sig.parameters.values():
+        if param.name in factories and repr(param.default) == "NOTHING":
+            # Replace attrs' NOTHING placeholder without calling the factory.
+            # Aliases match initializer parameter names, including private fields.
+            param = param.replace(default=_FactoryLabel(factories[param.name]))
+        elif (
+            param.name in defaults
+            and param.name not in factories
+            and param.default is not inspect.Parameter.empty
+        ):
+            # Keep parameter names and annotations, replacing only default values.
+            param = param.replace(default=_SourceExpression(defaults[param.name]))
+        parameters.append(param)
+
+    sig = sig.replace(parameters=parameters, return_annotation=inspect.Signature.empty)
+
+    return str(sig), return_annotation
 
 
 def setup(app):
+    """Register the signature handler with Sphinx."""
+    # Apply source-value rendering to generated and explicit autodoc directives
+    # Sphinx 9 registers its documenters at the default priority (500)
+    app.connect("config-inited", _register_source_documenters, priority=800)
     app.connect("autodoc-process-signature", autodoc_process_signature)

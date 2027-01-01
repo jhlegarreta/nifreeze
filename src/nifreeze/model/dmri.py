@@ -22,16 +22,34 @@
 #
 
 from importlib import import_module
-from typing import Any, Union
+from pathlib import Path
+from typing import Any, Mapping, Sequence, Union
 
 import numpy as np
-from dipy.core.gradients import check_multi_b, gradient_table_from_bvals_bvecs
+from dipy.core.gradients import GradientTable, check_multi_b, gradient_table_from_bvals_bvecs
 from joblib import Parallel, delayed
+from sklearn.gaussian_process.kernels import Kernel
 
 from nifreeze.data.dmri import DWI
-from nifreeze.data.dmri.utils import DEFAULT_LOWB_THRESHOLD, DEFAULT_MIN_S0, DTI_MIN_ORIENTATIONS
+from nifreeze.data.dmri.utils import (
+    DEFAULT_LOWB_THRESHOLD,
+    DEFAULT_MIN_S0,
+    DTI_MIN_ORIENTATIONS,
+    find_shelling_scheme,
+)
 from nifreeze.data.filtering import BVAL_ATOL, dwi_select_shells, grand_mean_normalization
-from nifreeze.model.base import BaseModel, ExpectationModel
+from nifreeze.model._dipy import GP_JITTER, GaussianProcessModel
+from nifreeze.model.base import BaseModel, ExpectationModel, FittingModel, PredictingModel
+from nifreeze.model.gpr import uses_bvalue
+from nifreeze.model.gqi import DEFAULT_RIDGE
+from nifreeze.model.lovo import (
+    DEFAULT_KRR_LAMBDA_GRID,
+    ClosedFormLOVOMixin,
+    fit_pooled_hyperparameters,
+    kernel_with_hyperparameters,
+    load_hyperparameters,
+    select_krr_lambda,
+)
 
 DEFAULT_S0_CLIP_PERCENTILE = 98
 """Upper percentile threshold for non-diffusion-weighted signal estimation."""
@@ -46,17 +64,21 @@ DKI requires at least 3 b-values (which can include b=0)."""
 """dMRI dataset DKI model insufficient shells error message."""
 
 
-def _exec_fit(model, data, chunk=None, **kwargs):
+def _exec_fit(
+    model: FittingModel, data: np.ndarray, chunk: int | None = None, **kwargs: Any
+) -> tuple[Any, int | None]:
     return model.fit(data, **kwargs), chunk
 
 
-def _exec_predict(model, chunk=None, **kwargs):
+def _exec_predict(
+    model: PredictingModel, chunk: int | None = None, **kwargs: Any
+) -> tuple[np.ndarray, int | None]:
     """Propagate model parameters and call predict."""
     return np.squeeze(model.predict(**kwargs)), chunk
 
 
 def _compute_data_mask(
-    shape: tuple,
+    shape: tuple[int, ...],
     brainmask: np.ndarray | None = None,
     bzero: np.ndarray | None = None,
     ignore_bzero: bool = False,
@@ -86,8 +108,8 @@ def _compute_data_mask(
     :obj:`~numpy.ndarray`
         The computed data mask.
     """
-    # Use the brainmask if available, else create a default mask
-    data_mask = brainmask if brainmask is not None else np.ones(shape, dtype=bool)
+    # Use a copy of the brainmask if available, else create a default mask
+    data_mask = brainmask.copy() if brainmask is not None else np.ones(shape, dtype=bool)
 
     # Modify the mask if b0 is not ignored
     if not ignore_bzero and bzero is not None:
@@ -114,7 +136,7 @@ def _compute_S0(
     Parameters
     ----------
     dwi_dataobj : :obj:`~numpy.ndarray`
-        DWI data.
+        DWI data, ``(N, X, Y, Z)``.
     data_mask : :obj:`~numpy.ndarray`
         The mask to apply on the data.
     bzero : :obj:`~numpy.ndarray`
@@ -133,7 +155,7 @@ def _compute_S0(
     # By default, set S0 to the q-th percentile of the DWI data within mask
     S0 = np.full(
         data_mask.sum(),
-        np.round(np.percentile(dwi_dataobj[data_mask, ...], default_percentile)),
+        np.round(np.percentile(dwi_dataobj[:, data_mask], default_percentile)),
     )
 
     # Modify S0 if b0 is not ignored
@@ -143,7 +165,44 @@ def _compute_S0(
     return S0
 
 
-def _append_bzero(dataobj, gtab, bzero=None):
+def _masked_volumes(
+    dataobj: np.ndarray, volumes: np.ndarray, voxels: np.ndarray | None = None
+) -> np.ndarray:
+    """Gather volumes at the selected voxels into a voxels-by-volumes array.
+
+    Reads one volume at a time from the ``(N, X, Y, Z)`` data object, so the only
+    allocation is the C-contiguous result, where each voxel's signal is contiguous
+    (the volumes-last layout DIPY and the GP expect). Voxels follow the C order of
+    ``volume[voxels]``.
+
+    Parameters
+    ----------
+    dataobj : :obj:`~numpy.ndarray`
+        The dataset's ``(N, X, Y, Z)`` data object.
+    volumes : :obj:`~numpy.ndarray`
+        Boolean mask of the ``N`` volumes to gather.
+    voxels : :obj:`~numpy.ndarray`, optional
+        Boolean ``(X, Y, Z)`` mask of the voxels to gather (all if :obj:`None`).
+
+    Returns
+    -------
+    :obj:`~numpy.ndarray`
+        Array of shape ``(n_voxels, n_volumes)``.
+
+    """
+    rows = np.flatnonzero(volumes)
+    flat = dataobj.reshape(dataobj.shape[0], -1)
+    cols = slice(None) if voxels is None else np.flatnonzero(voxels)
+    n_voxels = flat.shape[1] if voxels is None else int(np.count_nonzero(voxels))
+    out = np.empty((n_voxels, rows.size), dtype=dataobj.dtype)
+    for j, i in enumerate(rows):
+        out[:, j] = flat[i, cols]
+    return out
+
+
+def _append_bzero(
+    dataobj: np.ndarray, gtab: GradientTable, bzero: np.ndarray | None = None
+) -> tuple[np.ndarray, GradientTable]:
     """Append a b-zero volume to diffusion data and update the gradient table.
 
     If provided, appends a b-zero (non-diffusion-weighted) volume to the
@@ -153,7 +212,9 @@ def _append_bzero(dataobj, gtab, bzero=None):
     Parameters
     ----------
     dataobj : :obj:`~numpy.ndarray`
-        Diffusion-weighted imaging data.
+        Diffusion-weighted imaging data, with volumes on the last axis (as DIPY
+        expects; e.g., the ``(n_voxels, n_volumes)`` output of
+        :func:`_masked_volumes`).
     gtab : :obj:`~dipy.core.gradients.GradientTable`
         Gradient table object containing b-values and b-vectors corresponding
         to the input data.
@@ -207,8 +268,11 @@ class BaseDWIModel(BaseModel):
         "_models": "List with one or more (if parallel execution) model instances",
     }
 
-    def __init__(self, dataset: DWI, max_b: float | int | None = None, **kwargs):
-        """Initialization.
+    # Narrow the inherited dataset type for DWI-specific attributes
+    _dataset: DWI
+
+    def __init__(self, dataset: DWI, max_b: float | int | None = None, **kwargs: Any) -> None:
+        """
 
         Parameters
         ----------
@@ -231,11 +295,11 @@ class BaseDWIModel(BaseModel):
         if "DiffusionKurtosisModel" in model_str:
             bvals = dataset.gradients[:, -1]
             bvecs = dataset.gradients[:, :-1]
+            # The fit appends the b0 (if any) as one more volume
+            if dataset.bzero is not None:
+                bvals = np.concatenate([bvals, np.asarray([0])])
+                bvecs = np.concatenate([bvecs, np.zeros([1, 3])])
             gtab = gradient_table_from_bvals_bvecs(bvals, bvecs)
-            bzero = dataset.bzero
-            if bzero is not None:
-                bzero = bzero * dataset.brainmask if dataset.brainmask is not None else bzero
-            _, gtab = _append_bzero(dataset.dataobj, gtab, bzero=bzero)
             enough_b = check_multi_b(gtab, 3, non_zero=False)
             if not enough_b:
                 raise ValueError(DWI_DKI_SHELL_ERROR_MSG)
@@ -247,7 +311,7 @@ class BaseDWIModel(BaseModel):
 
         # Compute the data mask (ignores or uses b0 as specified)
         self._data_mask = _compute_data_mask(
-            dataset.dataobj.shape[:3],
+            dataset.shape3d,
             dataset.brainmask,
             dataset.bzero,
             ignore_bzero=ignore_bzero,
@@ -271,13 +335,12 @@ class BaseDWIModel(BaseModel):
 
         super().__init__(dataset, **kwargs)
 
-    def _fit(self, index: int | None = None, n_jobs: int | None = None, **kwargs) -> int:
+    def _fit(self, index: int | None = None, n_jobs: int | None = None, **kwargs: Any) -> int:
         """Fit the model chunk-by-chunk asynchronously"""
 
         if self._locked_fit is not None:
             return len(self._models)
 
-        brainmask = self._dataset.brainmask
         idxmask = np.ones(len(self._dataset), dtype=bool)
 
         if index is not None:
@@ -286,12 +349,12 @@ class BaseDWIModel(BaseModel):
             self._locked_fit = True
             self._warn_single_fit_canary()
 
-        data, _, gtab = self._dataset[idxmask]
-        # Select voxels within mask or just unravel 3D if no mask
-        data = data[brainmask, ...] if brainmask is not None else data.reshape(-1, data.shape[-1])
+        gradients = self._dataset.gradients[idxmask]
+        # Select the voxels of the data mask, which S0 and the predictions also use
+        data = _masked_volumes(self._dataset.dataobj, idxmask, self._data_mask)
 
         # Replace the gradient table with a DIPY object
-        gtab = gradient_table_from_bvals_bvecs(gtab[:, -1], gtab[:, :-1])
+        gtab: GradientTable = gradient_table_from_bvals_bvecs(gradients[:, -1], gradients[:, :-1])
 
         model_str = getattr(self, "_model_class", "")
 
@@ -302,11 +365,7 @@ class BaseDWIModel(BaseModel):
         if is_dki:
             bzero = self._dataset.bzero
             if bzero is not None:
-                bzero = (
-                    bzero[brainmask, ...]
-                    if brainmask is not None
-                    else bzero.reshape(data.shape[0])
-                )
+                bzero = bzero[self._data_mask, ...]
             data, gtab = _append_bzero(data, gtab, bzero=bzero)
 
         n_jobs = n_jobs or 1
@@ -322,7 +381,7 @@ class BaseDWIModel(BaseModel):
         }
         model = getattr(import_module(module_name), class_name)(gtab, **model_kwargs)
 
-        pargs = {} if n_jobs == 1 else {"engine": "joblib", "n_jobs": n_jobs}
+        pargs: dict[str, Any] = {} if n_jobs == 1 else {"engine": "joblib", "n_jobs": n_jobs}
         try:
             _modelfit, _ = _exec_fit(model, data, **pargs)
             self._models = [_modelfit]
@@ -346,7 +405,7 @@ class BaseDWIModel(BaseModel):
 
         return n_jobs
 
-    def fit_predict(self, index: int | None = None, **kwargs) -> Union[np.ndarray, None]:
+    def fit_predict(self, index: int | None = None, **kwargs: Any) -> Union[np.ndarray, None]:
         """
         Predict asynchronously chunk-by-chunk the diffusion signal.
 
@@ -379,11 +438,9 @@ class BaseDWIModel(BaseModel):
         )
 
         if n_models == 1:
-            predicted, _ = _exec_predict(
-                self._models[0], **(kwargs | {"gtab": gradient, "S0": self._S0})
-            )
+            predict_kwargs: dict[str, Any] = kwargs | {"gtab": gradient, "S0": self._S0}
+            predicted, _ = _exec_predict(self._models[0], **predict_kwargs)
         else:
-            predicted = [None] * n_models
             S0 = np.array_split(self._S0, n_models)
 
             # Parallelize process with joblib
@@ -396,10 +453,7 @@ class BaseDWIModel(BaseModel):
                     )
                     for i, model in enumerate(self._models)
                 )
-            for subprediction, rindex in results:
-                predicted[rindex] = subprediction
-
-            predicted = np.hstack(predicted)
+            predicted = np.hstack([subprediction for subprediction, _ in results])
 
         out_dtype = np.result_type(predicted.dtype, np.float32)
         retval = np.zeros(self._data_mask.shape, dtype=out_dtype)
@@ -412,6 +466,9 @@ class AverageDWIModel(ExpectationModel):
 
     __slots__ = ("_atol_low", "_atol_high", "_detrend")
 
+    # Narrow the inherited dataset type for DWI-specific attributes
+    _dataset: DWI
+
     def __init__(
         self,
         dataset: DWI,
@@ -419,10 +476,9 @@ class AverageDWIModel(ExpectationModel):
         atol_low: float = BVAL_ATOL,
         atol_high: float = BVAL_ATOL,
         detrend: bool = False,
-        **kwargs,
-    ):
+        **kwargs: Any,
+    ) -> None:
         r"""
-        Implement object initialization.
 
         Parameters
         ----------
@@ -448,7 +504,7 @@ class AverageDWIModel(ExpectationModel):
         self._atol_high = atol_high
         self._detrend = detrend
 
-    def fit_predict(self, index: int | None = None, *_, **kwargs) -> np.ndarray:
+    def fit_predict(self, index: int | None = None, *_: Any, **kwargs: Any) -> np.ndarray:
         """Return the average map."""
 
         if index is None:
@@ -461,17 +517,18 @@ class AverageDWIModel(ExpectationModel):
                 atol_low=self._atol_low,
                 atol_high=self._atol_high,
             )
-            shelldata = self._dataset.dataobj[..., shellmask]
+            shelldata = self._dataset.dataobj[shellmask]
 
         # Regress out global signal differences
         if self._detrend:
-            shelldata = grand_mean_normalization(shelldata, mask=None)
-
-        # Select the summary statistic
-        avg_func = np.median if self._stat == "median" else np.mean
+            normalized = grand_mean_normalization(shelldata, mask=None)
+            assert normalized is not None
+            shelldata = normalized
 
         # Calculate the average
-        return avg_func(shelldata, axis=-1)
+        if self._stat == "median":
+            return np.asarray(np.median(shelldata, axis=0))
+        return np.asarray(np.mean(shelldata, axis=0))
 
 
 class DTIModel(BaseDWIModel):
@@ -513,6 +570,7 @@ class GQIModel(BaseDWIModel):
         "sampling_length",
         "sphere",
         "recursion_level",
+        "ridge",
     )
     _model_class = "nifreeze.model.gqi.GeneralizedQSamplingModel"
 
@@ -528,13 +586,14 @@ class GPModel(BaseDWIModel):
     """
 
     applicable_schemes = frozenset({"single-shell", "multi-shell"})
-    # The GP interpolates the signal, so single-fit reproduces held-in volumes.
+    # The GP smooths over all volumes it was fitted on, so in single-fit the
+    # held-in volume leaks into its own prediction (a self-consistency check).
     single_fit_is_canary = True
 
-    _modelargs = ("kernel_model", "beta_l", "beta_a", "sigma_sq", "ell")
+    _modelargs = ("kernel_model", "beta_l", "beta_a", "sigma_sq", "ell", "nvox_prefit")
     _model_class = "nifreeze.model._dipy.GaussianProcessModel"
 
-    def _fit(self, index: int | None = None, n_jobs: int | None = None, **kwargs) -> int:
+    def _fit(self, index: int | None = None, n_jobs: int | None = None, **kwargs: Any) -> int:
         """Fit a single Gaussian process over all masked voxels."""
 
         if self._locked_fit is not None:
@@ -547,10 +606,10 @@ class GPModel(BaseDWIModel):
             self._locked_fit = True
             self._warn_single_fit_canary()
 
-        data, _, gtab = self._dataset[idxmask]
+        gtab = self._dataset.gradients[idxmask]
         # Restrict to the fitted voxels so predictions align with the scatter
         # mask used in ``fit_predict``.
-        train = data[self._data_mask, ...]
+        train = _masked_volumes(self._dataset.dataobj, idxmask, self._data_mask)
         gtab = gradient_table_from_bvals_bvecs(gtab[:, -1], gtab[:, :-1])
 
         module_name, class_name = self._model_class.rsplit(".", 1)
@@ -560,7 +619,7 @@ class GPModel(BaseDWIModel):
         self._models = [gp.fit(train, gtab)]
         return 1
 
-    def fit_predict(self, index: int | None = None, **kwargs) -> Union[np.ndarray, None]:
+    def fit_predict(self, index: int | None = None, **kwargs: Any) -> Union[np.ndarray, None]:
         """Fit the GP (LOVO or single-fit) and predict the held-out orientation."""
 
         kwargs.pop("omp_nthreads", None)
@@ -577,3 +636,149 @@ class GPModel(BaseDWIModel):
         retval = np.zeros(self._data_mask.shape, dtype=out_dtype)
         retval[self._data_mask, ...] = predicted
         return retval
+
+
+class GPLOOModel(ClosedFormLOVOMixin, GPModel):
+    """A Gaussian process with exact, closed-form leave-one-volume-out prediction.
+
+    With hyperparameters held fixed across folds, the GP posterior mean is a
+    linear smoother of the other volumes (see :mod:`nifreeze.model.lovo`), so
+    all LOVO predictions come from one matrix instead of one GP fit per volume.
+    Hyperparameters are either loaded (``hyperparameters``), e.g., pooled across
+    the subjects of an acquisition protocol, or fitted once on a random voxel
+    subsample of all volumes.
+    """
+
+    _center = True  # ``DiffusionGPR`` normalizes the targets (``normalize_y=True``)
+
+    def __init__(
+        self,
+        dataset: DWI,
+        hyperparameters: str | Path | Mapping[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> None:
+        """
+
+        Parameters
+        ----------
+        dataset : :obj:`~nifreeze.data.dmri.base.DWI`
+            Reference to a DWI object.
+        hyperparameters : :obj:`os.pathlike` or :obj:`~typing.Mapping`, optional
+            A hyperparameter record (see
+            :func:`~nifreeze.model.lovo.save_hyperparameters`). When given, no
+            hyperparameter is fitted at run time.
+        nvox_prefit : :obj:`int`, optional
+            Number of voxels used to fit the hyperparameters (all if :obj:`None`).
+        random_state : :obj:`int`, optional
+            Seed for the voxel subsample.
+
+        """
+        super().__init__(dataset, **kwargs)
+        self._hyperparameters = (
+            None if hyperparameters is None else load_hyperparameters(hyperparameters)
+        )
+        self._kernel: Kernel | None = None
+
+    def _resolve_kernel(self, gradients: np.ndarray) -> Kernel:
+        record = self._hyperparameters
+        kernel_model = self._model_kwargs.get("kernel_model")
+        if record is not None:
+            if kernel_model is not None and kernel_model != record["kernel_model"]:
+                raise ValueError(
+                    f"Requested kernel_model={kernel_model!r}, but the hyperparameters "
+                    f"were fitted for {record['kernel_model']!r}."
+                )
+            kernel_model = record["kernel_model"]
+        if kernel_model is None:
+            bvals = np.concatenate(([0.0], gradients[:, -1]))
+            scheme = find_shelling_scheme(bvals)[0]
+            kernel_model = "multishell" if scheme == "multi-shell" else "spherical"
+
+        kernel = GaussianProcessModel(
+            **{**self._model_kwargs, "kernel_model": kernel_model}
+        ).kernel
+        if record is not None:
+            return kernel_with_hyperparameters(kernel, record["hyperparameters"])
+        return fit_pooled_hyperparameters(
+            kernel, [_gp_design(gradients, kernel)], [self._hyperparameter_signals()]
+        )
+
+    def _covariance(self, gradients: np.ndarray) -> np.ndarray:
+        if self._kernel is None:
+            self._kernel = self._resolve_kernel(gradients)
+        covariance = self._kernel(_gp_design(gradients, self._kernel))
+        covariance[np.diag_indices_from(covariance)] += GP_JITTER
+        return np.asarray(covariance)
+
+
+class GQIKRRModel(ClosedFormLOVOMixin, GQIModel):
+    """GQI with closed-form leave-one-volume-out prediction.
+
+    The prediction of :class:`GQIModel` is kernel ridge regression on the GQI
+    basis, around a mean per shell (see
+    :meth:`~nifreeze.model.gqi.GeneralizedQSamplingFit.predict`). With the same
+    ridge :math:`\\lambda`, the predictions of all volumes come from one matrix,
+    built from :math:`\\mathbf{A} = \\mathbf{G} + \\lambda \\mathbf{I}`, instead of
+    one fit per volume. Both models share their default ridge.
+    """
+
+    def __init__(
+        self,
+        dataset: DWI,
+        krr_lambda: float | None = DEFAULT_RIDGE,
+        krr_lambda_grid: Sequence[float] = DEFAULT_KRR_LAMBDA_GRID,
+        **kwargs: Any,
+    ) -> None:
+        """
+
+        Parameters
+        ----------
+        dataset : :obj:`~nifreeze.data.dmri.base.DWI`
+            Reference to a DWI object.
+        krr_lambda : :obj:`float`, optional
+            Ridge :math:`\\lambda`, the ``ridge`` of :class:`GQIModel` (which takes
+            precedence when given). Defaults to
+            :data:`~nifreeze.model.gqi.DEFAULT_RIDGE`. If :obj:`None`, it is chosen
+            from ``krr_lambda_grid`` by closed-form LOVO error on a random voxel
+            subsample, on the dataset the model is built on; the ridge chosen then
+            changes with the motion in the data.
+        krr_lambda_grid : :obj:`~typing.Sequence` of :obj:`float`, optional
+            Candidate ridge strengths.
+        nvox_prefit : :obj:`int`, optional
+            Number of voxels used to choose the ridge strength, when ``krr_lambda``
+            is :obj:`None` (all if :obj:`None`).
+        random_state : :obj:`int`, optional
+            Seed for the voxel subsample.
+
+        """
+        super().__init__(dataset, **kwargs)
+        self._krr_lambda = self._model_kwargs.get("ridge", krr_lambda)
+        self._krr_lambda_grid = tuple(krr_lambda_grid)
+
+    def _covariance(self, gradients: np.ndarray) -> np.ndarray:
+        from nifreeze.model.gqi import GeneralizedQSamplingModel, sphere_gram
+
+        gtab = gradient_table_from_bvals_bvecs(gradients[:, -1], gradients[:, :-1])
+        gram = sphere_gram(GeneralizedQSamplingModel(gtab, **self._model_kwargs).kernel)
+        if self._krr_lambda is None:
+            self._krr_lambda = select_krr_lambda(
+                [gram],
+                [self._hyperparameter_signals()],
+                self._krr_lambda_grid,
+                shells=[self._shells(gradients)],
+            )
+        return np.asarray(gram + self._krr_lambda * np.eye(len(gram)))
+
+    def _shells(self, gradients: np.ndarray) -> np.ndarray:
+        from nifreeze.model.gqi import shell_bvalues
+
+        return shell_bvalues(gradients[:, -1])
+
+    def _postprocess(self, predicted: np.ndarray) -> np.ndarray:
+        # Diffusion signals are non-negative (as in GQI's own prediction)
+        return np.asarray(np.maximum(predicted, 0))
+
+
+def _gp_design(gradients: np.ndarray, kernel: Kernel) -> np.ndarray:
+    """Return the GP design matrix (the b-value column is kept only for multi-shell)."""
+    return gradients if uses_bvalue(kernel) else gradients[:, :3]
